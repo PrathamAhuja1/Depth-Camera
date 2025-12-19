@@ -1,81 +1,130 @@
-import os
 import cv2
+import threading
 import time
+import numpy as np
 
-# Fix for Linux/Wayland display crash
-os.environ["QT_QPA_PLATFORM"] = "xcb"
-
-def run_high_fps_setup():
-    # --- CONFIGURATION ---
-    # Check 'ls /dev/video*' in terminal if these IDs fail
-    cameras = [
-        {"name": "Front Left",   "id": 2}, 
-        {"name": "Front Right",  "id": 4},
-        {"name": "Bottom Cam",   "id": 6},
-        {"name": "Rear Cam",     "id": 8}
-    ]
-
-    caps = []
+CAM_CONFIG = [
+    # Front Cameras (Stereo)
+    {"id": 2, "name": "Front_Left",  "w": 1280, "h": 720}, 
+    {"id": 4, "name": "Front_Right", "w": 1280, "h": 720},
     
-    print("--- STARTING 480p @ 45 FPS MODE ---")
-    print("Requesting 45 FPS. Cameras will snap to their nearest supported speed (30 or 60).")
+    # Bottom Camera
+    {"id": 6, "name": "Bottom_Cam",  "w": 1280, "h": 720},
+    
+    # Back Camera
+    {"id": 8, "name": "Back_Cam",    "w": 1280, "h": 720},
+]
 
-    for cam in cameras:
-        print(f"Opening {cam['name']} (ID {cam['id']})...")
-        cap = cv2.VideoCapture(cam['id'])
-        
-        # --- 1. COMPRESSION (Crucial for 4 cameras) ---
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+# Note: If ID 8 doesn't exist for you, change it to 0.
 
-        # --- 2. SET STANDARD RESOLUTION (640x480) ---
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-        
-        # --- 3. REQUEST HIGHER FPS (45) ---
-        # Logitech will likely stay at 30. Sony might hit 45 or 60.
-        cap.set(cv2.CAP_PROP_FPS, 45)
+FPS_TARGET = 30
 
-        # --- 4. LOCK FOCUS ---
-        cap.set(cv2.CAP_PROP_AUTOFOCUS, 0) 
-        cap.set(cv2.CAP_PROP_FOCUS, 0) # 0 = Infinity
+class CameraThread:
+    def __init__(self, config):
+        self.id = config["id"]
+        self.name = config["name"]
+        self.target_w = config["w"]
+        self.target_h = config["h"]
+        self.frame = None
+        self.working = False
+        self.stopped = False
+        self.lock = threading.Lock()
 
-        # Check connection
-        if cap.isOpened():
-            ret, frame = cap.read()
-            if ret:
-                # Check what the camera ACTUALLY gave us
-                actual_fps = cap.get(cv2.CAP_PROP_FPS)
-                print(f"✅ Success: {cam['name']} running at {int(actual_fps)} FPS.")
-                caps.append({"cap": cap, "name": cam['name']})
+    def start(self):
+        threading.Thread(target=self.run, daemon=True).start()
+        return self
+
+    def run(self):
+        while not self.stopped:
+            cap = cv2.VideoCapture(self.id)
+            
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+            
+            # 2. Dimensions & Speed
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.target_w)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.target_h)
+            cap.set(cv2.CAP_PROP_FPS, FPS_TARGET)
+            
+            # 3. Buffer Size 1: Always grab the freshest frame (No Lag)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+            if cap.isOpened():
+                self.working = True
+                print(f"✅ {self.name} (ID {self.id}) LIVE @ 720p 30FPS")
+                
+                while not self.stopped:
+                    ret, frame = cap.read()
+                    if not ret:
+                        print(f"⚠️ {self.name} signal lost. Reconnecting...")
+                        break
+                    
+                    with self.lock:
+                        self.frame = frame
+                
+                self.working = False
+                cap.release()
             else:
-                print(f"⚠️  Warning: {cam['name']} opened but returned no frame.")
-        else:
-            print(f"❌ Error: Could not detect {cam['name']} at ID {cam['id']}")
-
-        # Warmup delay
-        time.sleep(0.5)
-
-    if not caps:
-        print("No cameras working.")
-        return
-
-    print(f"\n{len(caps)} cameras active. Press 'q' to quit.")
-
-    while True:
-        for cam_data in caps:
-            try:
-                ret, frame = cam_data['cap'].read()
-                if ret:
-                    cv2.imshow(cam_data['name'], frame)
-            except Exception:
                 pass
+            
+            if not self.stopped:
+                time.sleep(1.0)
 
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
+    def get_frame(self):
+        with self.lock:
+            if self.frame is not None:
+                return self.frame
+            else:
+                # Return Black Placeholder
+                img = np.zeros((720, 1280, 3), dtype=np.uint8)
+                cv2.putText(img, "NO SIGNAL", (400, 360), 
+                           cv2.FONT_HERSHEY_SIMPLEX, 2, (0, 0, 255), 3)
+                return img
 
-    for cam_data in caps:
-        cam_data['cap'].release()
-    cv2.destroyAllWindows()
+    def stop(self):
+        self.stopped = True
+
+def main():
+    
+    cameras = []
+    for cfg in CAM_CONFIG:
+        cam = CameraThread(cfg).start()
+        cameras.append(cam)
+        time.sleep(0.5) 
+    
+    print("--- SYSTEM LIVE ---")
+
+    try:
+        while True:
+            imgs_disp = []
+            
+            for cam in cameras:
+                img = cam.get_frame()
+                disp_frame = cv2.resize(img, (640, 360))
+                
+                # Label
+                color = (0, 255, 0) if cam.working else (0, 0, 255)
+                cv2.putText(disp_frame, f"{cam.name} (ID {cam.id})", (20, 40), 
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+                
+                imgs_disp.append(disp_frame)
+
+            # Grid: 2x2
+            top_row = np.hstack((imgs_disp[0], imgs_disp[1]))
+            bot_row = np.hstack((imgs_disp[2], imgs_disp[3]))
+            grid = np.vstack((top_row, bot_row))
+
+            cv2.imshow("AUV Quad View", grid)
+            
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
+                
+    except KeyboardInterrupt:
+        pass
+    finally:
+        print("Stopping streams...")
+        for cam in cameras:
+            cam.stop()
+        cv2.destroyAllWindows()
 
 if __name__ == "__main__":
-    run_high_fps_setup()
+    main()
